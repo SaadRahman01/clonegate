@@ -17,3 +17,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m unittest -v
       - run: python demo.py
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh docker/test.sh

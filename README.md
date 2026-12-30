@@ -25,7 +25,46 @@ python3 demo.py
 python3 -m unittest
 ```
 
-## Use it with your project
+## Try it with Docker
+
+```
+docker compose up --build
+```
+
+This starts a buggy demo app twice, as clone and real, behind CloneGate. In a
+second terminal:
+
+```
+curl "http://localhost:8080/notes?owner=ali"
+curl "http://localhost:8080/notes?owner=x%27%20OR%20%271%27=%271"
+```
+
+The first works. The second is an attack and is blocked. The verdicts appear
+in the first terminal. `sh docker/test.sh` checks the whole setup.
+
+### Your own project in Docker
+
+1. In `compose.yml`, replace the `clone` and `real` services with your project.
+   Keep the `networks` lines: they stop the clone from reaching the internet or
+   the real project, and stop visitors from going around the gate.
+2. If your project uses a database, give each side its own: one on
+   `clone_only` with fake data, one on `real_only`.
+3. In `docker/gate.json`, set the addresses and your own canaries, and start
+   with `"mode": "monitor"`.
+
+### Resetting the clone
+
+`./reset-clone.sh` replaces the clone with a fresh copy, and
+`./reset-clone.sh 1440` repeats that every day. With `clone_wait` set, visitors
+wait a few seconds during a reset instead of being blocked.
+
+Don't give the clone named volumes, because a reset keeps those. **A reset also
+logs everyone out of the clone** and removes accounts created since it started,
+so those users aren't fully tested until they log in or sign up again. Reset at
+quiet times, and look in the log for requests where `clone_status` and
+`real_status` differ.
+
+## Use it without Docker
 
 1. Run a second copy of your project with **fake data**, its own database, and
    no access to real email, payments or other outside services.
@@ -68,6 +107,7 @@ sessions) and a Python app (cookie and CSRF form).
   requests are tested as logged out. The log shows `"session_paired": false`.
 - **Some logins can't be paired:** codes sent by email or SMS, single sign-on
   and social logins, and tokens built inside the browser.
+- **Clone resets** lose sessions and new accounts, as described above.
 - **Restarts.** Pairs are kept in memory, so users must log in again after
   CloneGate restarts before their sessions are tested properly.
 - **Clone drift.** The clone's data differs from the real data, so some attacks

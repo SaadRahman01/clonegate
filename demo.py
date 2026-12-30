@@ -4,7 +4,9 @@
 For local demonstration only. Never deploy NotesApp.
 """
 import json
+import os
 import sqlite3
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
@@ -52,15 +54,19 @@ def start(server):
     return server
 
 
-def start_app(admin_secret):
-    app = ThreadingHTTPServer(("127.0.0.1", 0), NotesApp)
+def make_app(admin_secret, host="127.0.0.1", port=0):
+    app = ThreadingHTTPServer((host, port), NotesApp)
     app.hits = 0
     app.db = sqlite3.connect(":memory:", check_same_thread=False)
     app.db.execute("CREATE TABLE notes (owner TEXT, text TEXT)")
     app.db.executemany("INSERT INTO notes VALUES (?, ?)",
                        [("ali", "buy milk"), ("admin", admin_secret)])
     app.db.commit()
-    return start(app)
+    return app
+
+
+def start_app(admin_secret):
+    return start(make_app(admin_secret))
 
 
 def start_stack(**overrides):
@@ -85,6 +91,8 @@ def call(port, path, data=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["serve"]:  # used by the Docker demo
+        make_app(os.environ["SECRET"], "0.0.0.0", int(sys.argv[2])).serve_forever()
     clone, real, gate = start_stack()
     for label, owner in [("Normal request", "ali"),
                          ("Data-stealing request", "x' OR '1'='1"),

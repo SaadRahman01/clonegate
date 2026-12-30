@@ -23,6 +23,7 @@ DEFAULTS = {
     "real": "http://127.0.0.1:9002",
     "mode": "enforce",              # "enforce" blocks, "monitor" only logs
     "clone_timeout": 3.0,
+    "clone_wait": 0,                # seconds to wait for a restarting clone
     "real_timeout": 30.0,
     "max_request_bytes": 1_000_000,
     "max_response_bytes": 5_000_000,
@@ -35,7 +36,7 @@ DEFAULTS = {
     ],
     "strip_from_clone": [],         # e.g. ["authorization", "cookie"]
     "pair_sessions": True,          # keep users logged in on the clone too
-    "log_file": "clonegate.jsonl",
+    "log_file": "clonegate.jsonl",  # "-" prints to the terminal
 }
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -47,6 +48,10 @@ REPLACED = {"content-length", "expect", "x-forwarded-for"}
 
 class TooLarge(Exception):
     pass
+
+
+class CantConnect(OSError):
+    """No connection was made, so nothing was sent."""
 
 
 def load_config(path=None, **overrides):
@@ -81,6 +86,10 @@ def send_upstream(base, method, path, headers, body, timeout, limit=None):
     conn = cls(url.hostname, url.port, timeout=timeout)
     deadline = time.monotonic() + timeout
     try:
+        try:
+            conn.connect()
+        except OSError as e:
+            raise CantConnect(str(e)) from e
         conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
         for name, value in headers:
             conn.putheader(name, value)
@@ -139,9 +148,19 @@ def test_on_clone(cfg, method, path, headers, body):
             "if-modified-since"} | {h.lower() for h in cfg["strip_from_clone"]}
     clone_headers = [(k, v) for k, v in headers if k.lower() not in drop]
     clone_headers.append(("Accept-Encoding", "identity"))
+    give_up = time.monotonic() + cfg["clone_wait"]
     try:
-        result = send_upstream(cfg["clone"], method, path, clone_headers, body,
-                               cfg["clone_timeout"], cfg["max_response_bytes"])
+        while True:
+            try:
+                result = send_upstream(
+                    cfg["clone"], method, path, clone_headers, body,
+                    cfg["clone_timeout"], cfg["max_response_bytes"])
+                break
+            except CantConnect:
+                # Safe to retry: the clone never saw the request.
+                if time.monotonic() >= give_up:
+                    raise
+                time.sleep(0.25)
     except TooLarge:
         return ["clone_response_too_large"], None
     except TimeoutError:
@@ -224,17 +243,20 @@ class Handler(BaseHTTPRequestHandler):
         reasons, clone_reply = test_on_clone(
             cfg, self.command, path2, headers2, body2)
         if reasons and cfg["mode"] == "enforce":
-            self.record(rid, "blocked", reasons, start, paired)
+            self.record(rid, "blocked", reasons, start, paired, clone_reply)
             return self.reply(403, "blocked by CloneGate", rid)
-        self.record(rid, "flagged" if reasons else "passed", reasons, start,
-                    paired)
-
+        verdict = "flagged" if reasons else "passed"
+        gate_ms = round((time.monotonic() - start) * 1000, 1)
         try:
             status, resp_headers, data = send_upstream(
                 cfg["real"], self.command, self.path, headers, body,
                 cfg["real_timeout"])
         except (OSError, http.client.HTTPException):
+            self.record(rid, verdict, reasons, start, paired, clone_reply,
+                        502, gate_ms)
             return self.reply(502, "real project unavailable", rid)
+        self.record(rid, verdict, reasons, start, paired, clone_reply,
+                    status, gate_ms)
         if pairs and clone_reply:
             pairs.learn(clone_reply, (status, resp_headers, data))
         self.send_response_only(status)
@@ -250,7 +272,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def record(self, rid, verdict, reasons, start, paired=None):
+    def record(self, rid, verdict, reasons, start, paired=None,
+               clone_reply=None, real_status=None, gate_ms=None):
         # Query strings, headers and bodies are left out: they can hold secrets.
         self.server.write_log({
             "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -258,7 +281,11 @@ class Handler(BaseHTTPRequestHandler):
             "method": self.command, "path": self.path.split("?")[0],
             "verdict": verdict, "reasons": reasons,
             "session_paired": paired,
-            "gate_ms": round((time.monotonic() - start) * 1000, 1),
+            # If these differ, the clone may not have tested the same thing.
+            "clone_status": clone_reply[0] if clone_reply else None,
+            "real_status": real_status,
+            "gate_ms": gate_ms if gate_ms is not None
+            else round((time.monotonic() - start) * 1000, 1),
         })
 
     do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = \
@@ -276,6 +303,10 @@ class Gate(ThreadingHTTPServer):
         super().__init__((host, int(port)), Handler)
 
     def write_log(self, event):
+        if self.cfg["log_file"] == "-":
+            with self.lock:
+                print(json.dumps(event), flush=True)
+            return
         with self.lock, open(self.cfg["log_file"], "a", encoding="utf-8") as f:
             f.write(json.dumps(event) + "\n")
 
@@ -290,7 +321,7 @@ def main():
         sys.exit(f"config error: {e}")
     gate = Gate(cfg)
     print(f"CloneGate ({cfg['mode']}) on http://{cfg['listen']}: "
-          f"clone {cfg['clone']} -> real {cfg['real']}")
+          f"clone {cfg['clone']} -> real {cfg['real']}", flush=True)
     try:
         gate.serve_forever()
     except KeyboardInterrupt:

@@ -2,13 +2,14 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
 from clonegate import load_config
-from demo import CANARY, call, start, start_stack
+from demo import CANARY, call, make_app, start, start_stack
 
 INJECTION = "/notes?owner=" + quote("x' OR '1'='1")
 
@@ -74,6 +75,24 @@ class GateTest(unittest.TestCase):
         _, real, gate = self.stack(clone=f"http://127.0.0.1:{port}")
         self.assertEqual(call(gate.server_port, "/notes?owner=ali")[0], 403)
         self.assertEqual(real.hits, 0)
+
+    def test_waits_for_restarting_clone(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        _, real, gate = self.stack(clone=f"http://127.0.0.1:{port}", clone_wait=10)
+
+        def restart():
+            time.sleep(0.5)
+            app = start(make_app(CANARY, port=port))
+            self.addCleanup(app.db.close)
+            self.addCleanup(app.server_close)
+            self.addCleanup(app.shutdown)
+        threading.Thread(target=restart).start()
+        self.assertEqual(call(gate.server_port, "/notes?owner=ali")[0], 200)
+        self.assertEqual(real.hits, 1)
+        event = self.events()[0]
+        self.assertEqual((event["clone_status"], event["real_status"]), (200, 200))
 
     def test_hanging_clone_times_out(self):
         class Slow(BaseHTTPRequestHandler):

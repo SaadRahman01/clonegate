@@ -10,7 +10,7 @@ Bug reports, ideas and pull requests are welcome.
 
 Good places to start:
 
-- Docker setup with automatic clone resets
+- Keeping users logged in on the clone across resets
 - Pairing for social login and single sign-on
 - Noticing silent changes to the clone, such as unexpected files or data
 - Streaming, chunked uploads and WebSockets

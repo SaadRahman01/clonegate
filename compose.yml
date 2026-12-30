@@ -1,0 +1,46 @@
+# Demo: docker compose up --build
+# Own project: replace the "clone" and "real" services. See README.md.
+name: clonegate
+
+services:
+  gate:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./docker/gate.json:/config/gate.json:ro
+    networks: [front, clone_only, real_only]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # Fake data only. No ports, and no named volumes, so that a reset wipes it.
+  clone:
+    build:
+      context: .
+      dockerfile: docker/demo.Dockerfile
+    environment:
+      SECRET: CANARY-7f3a91-not-a-real-secret
+    networks: [clone_only]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 200
+    restart: unless-stopped
+
+  # No ports: it can only be reached through the gate.
+  real:
+    build:
+      context: .
+      dockerfile: docker/demo.Dockerfile
+    environment:
+      SECRET: the real admin secret
+    networks: [real_only]
+    restart: unless-stopped
+
+networks:
+  front:
+  clone_only:
+    internal: true   # the clone can't reach the internet or the real project
+  real_only:
